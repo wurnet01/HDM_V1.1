@@ -1,4 +1,5 @@
 import type { Sql } from "@/lib/db";
+import { signedMediaUrl, versionOf } from "./media-url.server";
 import {
   emptyReactions,
   FEELINGS,
@@ -40,7 +41,10 @@ type ProfileRow = {
   message_policy: "everyone" | "friends";
   last_seen_at: unknown;
   created_at: unknown;
+  updated_at?: unknown;
 };
+
+const MEDIA_MARKER = "@media";
 
 type PostRow = {
   id: number;
@@ -115,12 +119,16 @@ function pub(row: {
   display_name: string;
   avatar_url: string | null;
   last_seen_at?: unknown;
+  updated_at?: unknown;
 }): PublicUser {
   return {
     userId: row.user_id,
     username: row.username,
     displayName: row.display_name,
-    avatarUrl: row.avatar_url,
+    avatarUrl:
+      row.avatar_url === MEDIA_MARKER
+        ? signedMediaUrl("avatar", row.user_id, versionOf(row.updated_at))
+        : row.avatar_url,
     lastSeenAt: row.last_seen_at ? iso(row.last_seen_at) : null,
   };
 }
@@ -206,9 +214,15 @@ async function relationOf(sql: Sql, me: string, other: string): Promise<Relation
 }
 
 async function ensureProfile(sql: Sql, userId: string) {
-  const existing = await sql`select user_id from profiles where user_id = ${userId} limit 1`;
+  const existing = await sql<{ stale: boolean }>`
+    select last_seen_at < now() - interval '1 minute' as stale
+    from profiles where user_id = ${userId} limit 1
+  `;
   if (existing.length) {
-    await sql`update profiles set last_seen_at = now() where user_id = ${userId}`;
+    // Every server call lands here; writing on each one turned reads into row-lock contention.
+    if (existing[0].stale) {
+      await sql`update profiles set last_seen_at = now() where user_id = ${userId}`;
+    }
     return;
   }
   const users = await sql<{ name: string; image: string | null }>`
@@ -222,7 +236,7 @@ async function ensureProfile(sql: Sql, userId: string) {
     try {
       await sql`
         insert into profiles (user_id, username, display_name, avatar_url)
-        values (${userId}, ${username}, ${name}, ${users[0].image})
+        values (${userId}, ${username}, ${name}, ${users[0].image?.startsWith("data:") ? null : users[0].image})
       `;
       return;
     } catch (error) {
@@ -234,58 +248,95 @@ async function ensureProfile(sql: Sql, userId: string) {
 }
 
 async function loadProfileRow(sql: Sql, userId: string) {
-  const rows = await sql<ProfileRow>`select * from profiles where user_id = ${userId} limit 1`;
+  const rows = await sql<ProfileRow>`select * from profile_cards where user_id = ${userId} limit 1`;
   if (!rows.length) fail("Profile not found");
   return rows[0];
 }
 
-async function mutualCount(sql: Sql, me: string, other: string) {
-  const rows = await sql<{ n: number }>`
-    with mine as (
-      select case when requester_id = ${me} then addressee_id else requester_id end as id
-      from friendships
-      where status = 'accepted' and (requester_id = ${me} or addressee_id = ${me})
-    )
-    select count(*)::int as n from friendships f
-    where f.status = 'accepted'
-      and (
-        (f.requester_id = ${other} and f.addressee_id in (select id from mine))
-        or (f.addressee_id = ${other} and f.requester_id in (select id from mine))
-      )
-  `;
-  return num(rows[0]?.n);
+async function toProfile(sql: Sql, me: string, row: ProfileRow, restricted = false): Promise<Profile> {
+  const [profile] = await toProfiles(sql, me, [row], () => restricted);
+  return profile;
 }
 
-async function toProfile(sql: Sql, me: string, row: ProfileRow, restricted = false): Promise<Profile> {
-  const [friends, posts, stories, mutuals] = await Promise.all([
-    sql<{ n: number }>`
-      select count(*)::int as n from friendships
-      where status = 'accepted' and (requester_id = ${row.user_id} or addressee_id = ${row.user_id})
+/**
+ * Builds many profiles with three queries total. The previous per-row version ran six
+ * queries per profile, so lists of 8–80 people fanned out into hundreds of queries.
+ */
+async function toProfiles(
+  sql: Sql,
+  me: string,
+  rows: ProfileRow[],
+  isRestricted: (row: ProfileRow, relation: Relation) => boolean = () => false,
+): Promise<Profile[]> {
+  if (!rows.length) return [];
+  const ids = [...new Set(rows.map((row) => row.user_id))];
+  const [stats, ships, blocks] = await Promise.all([
+    sql<{ id: string; friends: number; posts: number; stories: number; mutuals: number }>`
+      with mine as (
+        select case when requester_id = ${me} then addressee_id else requester_id end as id
+        from friendships
+        where status = 'accepted' and (requester_id = ${me} or addressee_id = ${me})
+      )
+      select u.id,
+        (select count(*)::int from friendships f
+          where f.status = 'accepted' and (f.requester_id = u.id or f.addressee_id = u.id)) as friends,
+        (select count(*)::int from posts p where p.author_id = u.id) as posts,
+        (select count(*)::int from stories s where s.author_id = u.id and s.expires_at > now()) as stories,
+        (select count(*)::int from friendships f
+          where f.status = 'accepted'
+            and (
+              (f.requester_id = u.id and f.addressee_id in (select id from mine))
+              or (f.addressee_id = u.id and f.requester_id in (select id from mine))
+            )) as mutuals
+      from unnest(${ids}::text[]) as u(id)
     `,
-    sql<{ n: number }>`select count(*)::int as n from posts where author_id = ${row.user_id}`,
-    sql<{ n: number }>`
-      select count(*)::int as n from stories
-      where author_id = ${row.user_id} and expires_at > now()
+    sql<{ id: number; requester_id: string; addressee_id: string; status: string }>`
+      select id, requester_id, addressee_id, status from friendships
+      where (requester_id = ${me} and addressee_id = any(${ids}::text[]))
+         or (addressee_id = ${me} and requester_id = any(${ids}::text[]))
+      order by case when status = 'accepted' then 0 else 1 end, id desc
     `,
-    mutualCount(sql, me, row.user_id),
+    sql<{ blocker_id: string; blocked_id: string }>`
+      select blocker_id, blocked_id from blocks
+      where (blocker_id = ${me} and blocked_id = any(${ids}::text[]))
+         or (blocked_id = ${me} and blocker_id = any(${ids}::text[]))
+    `,
   ]);
-  const relation = await relationOf(sql, me, row.user_id);
-  return {
-    ...pub(row),
-    bio: restricted ? "" : row.bio,
-    location: restricted ? "" : row.location,
-    website: restricted ? "" : row.website,
-    coverUrl: restricted ? null : row.cover_url,
-    isPrivate: row.is_private,
-    messagePolicy: row.message_policy,
-    createdAt: iso(row.created_at),
-    relation,
-    friendCount: num(friends[0]?.n),
-    postCount: restricted ? 0 : num(posts[0]?.n),
-    storyCount: restricted ? 0 : num(stories[0]?.n),
-    mutuals,
-    restricted,
+  const statsById = new Map(stats.map((row) => [row.id, row]));
+  const relationFor = (other: string): Relation => {
+    if (other === me) return "self";
+    const blockRows = blocks.filter((row) => row.blocker_id === other || row.blocked_id === other);
+    if (blockRows.some((row) => row.blocker_id === me)) return "blocked";
+    const ship = ships.find((row) => row.requester_id === other || row.addressee_id === other);
+    if (blockRows.length || !ship) return "none";
+    if (ship.status === "accepted") return "friends";
+    return ship.requester_id === me ? "outgoing" : "incoming";
   };
+  return rows.map((row) => {
+    const relation = relationFor(row.user_id);
+    const restricted = isRestricted(row, relation);
+    const stat = statsById.get(row.user_id);
+    const cover =
+      row.cover_url === MEDIA_MARKER
+        ? signedMediaUrl("cover", row.user_id, versionOf(row.updated_at))
+        : row.cover_url;
+    return {
+      ...pub(row),
+      bio: restricted ? "" : row.bio,
+      location: restricted ? "" : row.location,
+      website: restricted ? "" : row.website,
+      coverUrl: restricted ? null : cover,
+      isPrivate: row.is_private,
+      messagePolicy: row.message_policy,
+      createdAt: iso(row.created_at),
+      relation,
+      friendCount: num(stat?.friends),
+      postCount: restricted ? 0 : num(stat?.posts),
+      storyCount: restricted ? 0 : num(stat?.stories),
+      mutuals: num(stat?.mutuals),
+      restricted,
+    };
+  });
 }
 
 async function displayName(sql: Sql, userId: string) {
@@ -368,7 +419,7 @@ async function usersByIds(sql: Sql, ids: string[]) {
   const map = new Map<string, PublicUser>();
   if (!ids.length) return map;
   const rows = await sql<ProfileRow>`
-    select * from profiles where user_id = any(${ids}::text[])
+    select * from profile_cards where user_id = any(${ids}::text[])
   `;
   for (const row of rows) map.set(row.user_id, pub(row));
   return map;
@@ -380,8 +431,10 @@ async function hydratePosts(sql: Sql, me: string, rows: PostRow[], nestShared: b
   const authorIds = [...new Set(rows.map((row) => row.author_id))];
   const [authors, mediaRows, reactionRows, mineRows, commentRows, shareRows, savedRows] = await Promise.all([
     usersByIds(sql, authorIds),
-    sql<{ id: number; post_id: number; kind: "image" | "video"; url: string }>`
-      select id, post_id, kind, url from post_media
+    sql<{ id: number; post_id: number; kind: "image" | "video"; url: string | null }>`
+      select id, post_id, kind,
+        case when substr(url, 1, 5) = 'data:' then null else url end as url
+      from post_media
       where post_id = any(${ids}::int[])
       order by sort_order asc, id asc
     `,
@@ -413,7 +466,7 @@ async function hydratePosts(sql: Sql, me: string, rows: PostRow[], nestShared: b
   const media = new Map<number, Media[]>();
   for (const row of mediaRows) {
     const list = media.get(row.post_id) ?? [];
-    list.push({ id: row.id, kind: row.kind, url: row.url });
+    list.push({ id: row.id, kind: row.kind, url: row.url ?? signedMediaUrl("post", row.id) });
     media.set(row.post_id, list);
   }
   const reactions = new Map<number, ReactionCounts>();
@@ -544,7 +597,7 @@ async function visibleFeedWhere(me: string, filter: FeedFilter, cursor: string |
     )
     select p.*
     from posts p
-    join profiles pr on pr.user_id = p.author_id
+    join profile_cards pr on pr.user_id = p.author_id
     where not exists (
       select 1 from blocks b
       where (b.blocker_id = $1 and b.blocked_id = p.author_id)
@@ -587,7 +640,7 @@ function storyCards(
   return rows.map((row) => ({
     id: row.id,
     kind: row.kind,
-    mediaUrl: row.media_url,
+    mediaUrl: row.media_url === MEDIA_MARKER ? signedMediaUrl("story", row.id) : row.media_url,
     caption: row.caption,
     bg: row.bg,
     audience: row.audience,
@@ -710,7 +763,10 @@ export function getBootstrap(userId: string) {
 
 async function bootstrap(sql: Sql, me: string): Promise<Bootstrap> {
   await ensureProfile(sql, me);
-  await sql`delete from stories where expires_at < now() - interval '2 days'`;
+  // A table-wide delete on every poll from every user serialized the database; sweep occasionally.
+  if (Math.random() < 0.02) {
+    await sql`delete from stories where expires_at < now() - interval '2 days'`;
+  }
   const meRow = await loadProfileRow(sql, me);
   const meProfile = await toProfile(sql, me, meRow);
   const [suggestions, trending, communities, events, activeFriends, stories, notes, unreadMessages, incoming] =
@@ -767,7 +823,7 @@ async function suggest(sql: Sql, me: string): Promise<Profile[]> {
           or (f.addressee_id = p.user_id and f.requester_id in (select id from mine))
         )
     ) as mutuals
-    from profiles p
+    from profile_cards p
     where p.user_id <> ${me}
       and not exists (
         select 1 from blocks b
@@ -782,20 +838,14 @@ async function suggest(sql: Sql, me: string): Promise<Profile[]> {
     order by mutuals desc, p.created_at desc
     limit 8
   `;
-  const profiles: Profile[] = [];
-  for (const row of rows) {
-    const profile = await toProfile(sql, me, row);
-    profile.mutuals = num(row.mutuals);
-    profiles.push(profile);
-  }
-  return profiles;
+  return toProfiles(sql, me, rows, (row, relation) => row.is_private && relation !== "friends");
 }
 
 async function trends(sql: Sql): Promise<Trend[]> {
   const rows = await sql<{ body: string }>`
     select p.body
     from posts p
-    join profiles pr on pr.user_id = p.author_id
+    join profile_cards pr on pr.user_id = p.author_id
     where p.created_at > now() - interval '14 days'
       and p.visibility = 'public'
       and pr.is_private = false
@@ -828,7 +878,7 @@ async function active(sql: Sql, me: string): Promise<PublicUser[]> {
       from friendships
       where status = 'accepted' and (requester_id = ${me} or addressee_id = ${me})
     )
-    select p.* from profiles p
+    select p.* from profile_cards p
     where p.user_id in (select id from mine)
       and p.last_seen_at > now() - interval '3 minutes'
     order by p.last_seen_at desc
@@ -849,6 +899,7 @@ async function storyRings(sql: Sql, me: string): Promise<StoryGroup[]> {
     display_name: string;
     avatar_url: string | null;
     last_seen_at: unknown;
+    updated_at: unknown;
   }>`
     with friends as (
       select case when requester_id = ${me} then addressee_id else requester_id end as id
@@ -859,9 +910,9 @@ async function storyRings(sql: Sql, me: string): Promise<StoryGroup[]> {
       exists (
         select 1 from story_views v where v.story_id = s.id and v.viewer_id = ${me}
       ) as seen,
-      p.username, p.display_name, p.avatar_url, p.last_seen_at
+      p.username, p.display_name, p.avatar_url, p.last_seen_at, p.updated_at
     from stories s
-    join profiles p on p.user_id = s.author_id
+    join profile_cards p on p.user_id = s.author_id
     where s.expires_at > now()
       and not exists (
         select 1 from blocks b
@@ -886,6 +937,7 @@ async function storyRings(sql: Sql, me: string): Promise<StoryGroup[]> {
           display_name: row.display_name,
           avatar_url: row.avatar_url,
           last_seen_at: row.last_seen_at,
+          updated_at: row.updated_at,
         }),
         mine: row.author_id === me,
         hasUnseen: false,
@@ -1146,7 +1198,7 @@ export function listReactors(userId: string, targetType: "post" | "comment" | "s
     const rows = await sql<ProfileRow & { kind: ReactionKind }>`
       select p.*, r.kind
       from reactions r
-      join profiles p on p.user_id = r.user_id
+      join profile_cards p on p.user_id = r.user_id
       where r.target_type = ${targetType} and r.target_id = ${targetId}
       order by r.created_at desc
       limit 80
@@ -1346,7 +1398,7 @@ export function getProfile(userId: string, username: string) {
   return guard(database().then(async (sql) => {
     await ensureProfile(sql, userId);
     const rows = await sql<ProfileRow>`
-      select * from profiles where lower(username) = lower(${username}) limit 1
+      select * from profile_cards where lower(username) = lower(${username}) limit 1
     `;
     if (!rows.length) return null;
     const row = rows[0];
@@ -1395,8 +1447,14 @@ export function updateProfile(
     const website = cleanText(input.website ?? "", 200, "Website");
     if (website && !/^https?:\/\/\S+$/i.test(website)) fail("Website must start with http:// or https://");
     if (input.messagePolicy !== "everyone" && input.messagePolicy !== "friends") fail("Invalid message setting");
-    assertImage(input.avatarUrl, "Profile photo");
-    assertImage(input.coverUrl, "Cover photo");
+    // The client echoes back the URL it was given (/api/media/... or an OAuth avatar).
+    // Only a fresh data URL is a new upload; anything else keeps the stored value.
+    const keepAvatar = typeof input.avatarUrl === "string" && !input.avatarUrl.startsWith("data:");
+    const keepCover = typeof input.coverUrl === "string" && !input.coverUrl.startsWith("data:");
+    const nextAvatar = keepAvatar ? null : input.avatarUrl;
+    const nextCover = keepCover ? null : input.coverUrl;
+    assertImage(nextAvatar, "Profile photo");
+    assertImage(nextCover, "Cover photo");
     const taken = await sql`
       select user_id from profiles
       where lower(username) = ${username} and user_id <> ${userId}
@@ -1410,14 +1468,17 @@ export function updateProfile(
         bio = ${bio},
         location = ${location},
         website = ${website},
-        avatar_url = ${input.avatarUrl},
-        cover_url = ${input.coverUrl},
+        avatar_url = case when ${keepAvatar}::boolean then avatar_url else ${nextAvatar}::text end,
+        cover_url = case when ${keepCover}::boolean then cover_url else ${nextCover}::text end,
         is_private = ${input.isPrivate},
         message_policy = ${input.messagePolicy},
         updated_at = now()
       where user_id = ${userId}
     `;
-    await sql`update "user" set name = ${displayNameText}, image = ${input.avatarUrl} where id = ${userId}`;
+    // Never copy the avatar into "user".image: it is a base64 data URL, and Better Auth
+    // serializes the user row into the session_data cookie, which then overflows the
+    // request header limit (494 REQUEST_HEADER_TOO_LARGE). The avatar lives in profiles.avatar_url.
+    await sql`update "user" set name = ${displayNameText} where id = ${userId}`;
     const row = await loadProfileRow(sql, userId);
     return toProfile(sql, userId, row);
   }), "Could not save your profile");
@@ -1430,7 +1491,7 @@ export function searchAll(userId: string, q: string) {
     if (query.length < 2) return { users: [] as Profile[], posts: [] as Post[], communities: [] as CommunityCard[] };
     const pattern = likePattern(query);
     const users = await sql<ProfileRow>`
-      select * from profiles p
+      select * from profile_cards p
       where (p.username ilike ${pattern} or p.display_name ilike ${pattern})
         and p.user_id <> ${userId}
         and not exists (
@@ -1441,12 +1502,7 @@ export function searchAll(userId: string, q: string) {
       order by p.display_name asc
       limit 12
     `;
-    const profiles: Profile[] = [];
-    for (const row of users) {
-      const relation = await relationOf(sql, userId, row.user_id);
-      const restricted = row.is_private && relation !== "friends";
-      profiles.push(await toProfile(sql, userId, row, restricted));
-    }
+    const profiles = await toProfiles(sql, userId, users, (row, relation) => row.is_private && relation !== "friends");
     const postRows = await sql<PostRow>`
       with friends as (
         select case when requester_id = ${userId} then addressee_id else requester_id end as id
@@ -1458,7 +1514,7 @@ export function searchAll(userId: string, q: string) {
       )
       select p.*
       from posts p
-      join profiles pr on pr.user_id = p.author_id
+      join profile_cards pr on pr.user_id = p.author_id
       where (p.body ilike ${pattern} or pr.display_name ilike ${pattern} or pr.username ilike ${pattern})
         and not exists (
           select 1 from blocks b
@@ -1623,7 +1679,7 @@ export function listFriendBoard(userId: string, tab: "people" | "requests" | "fr
     const rows = await sql<ProfileRow & { requester_id: string; addressee_id: string }>`
       select p.*, f.requester_id, f.addressee_id
       from friendships f
-      join profiles p on p.user_id = case when f.requester_id = ${userId} then f.addressee_id else f.requester_id end
+      join profile_cards p on p.user_id = case when f.requester_id = ${userId} then f.addressee_id else f.requester_id end
       where (
         (${tab} = 'friends' and f.status = 'accepted' and (f.requester_id = ${userId} or f.addressee_id = ${userId}))
         or (${tab} = 'requests' and f.status = 'pending' and f.addressee_id = ${userId})
@@ -1632,9 +1688,7 @@ export function listFriendBoard(userId: string, tab: "people" | "requests" | "fr
       order by f.updated_at desc
       limit 80
     `;
-    const people: Profile[] = [];
-    for (const row of rows) people.push(await toProfile(sql, userId, row));
-    return { people };
+    return { people: await toProfiles(sql, userId, rows) };
   }), "Could not load friends");
 }
 
@@ -1642,7 +1696,7 @@ export function listBlocked(userId: string) {
   return guard(database().then(async (sql) => {
     const rows = await sql<ProfileRow>`
       select p.* from blocks b
-      join profiles p on p.user_id = b.blocked_id
+      join profile_cards p on p.user_id = b.blocked_id
       where b.blocker_id = ${userId}
       order by b.created_at desc
     `;
@@ -1683,7 +1737,7 @@ export function createStory(
 export function getStoryDetail(userId: string, authorId: string) {
   return guard(database().then(async (sql) => {
     await ensureProfile(sql, userId);
-    const authors = await sql<ProfileRow>`select * from profiles where user_id = ${authorId} limit 1`;
+    const authors = await sql<ProfileRow>`select * from profile_cards where user_id = ${authorId} limit 1`;
     if (!authors.length) fail("Story not found");
     const rows = await sql<{
       id: number;
@@ -1698,7 +1752,9 @@ export function getStoryDetail(userId: string, authorId: string) {
       view_count: number;
       author_id: string;
     }>`
-      select s.id, s.kind, s.media_url, s.caption, s.bg, s.audience, s.created_at, s.expires_at, s.author_id,
+      select s.id, s.kind,
+        case when substr(s.media_url, 1, 5) = 'data:' then '@media' else s.media_url end as media_url,
+        s.caption, s.bg, s.audience, s.created_at, s.expires_at, s.author_id,
         exists (select 1 from story_views v where v.story_id = s.id and v.viewer_id = ${userId}) as seen,
         (select count(*)::int from story_views v where v.story_id = s.id) as view_count
       from stories s
@@ -1723,7 +1779,7 @@ export function getStoryDetail(userId: string, authorId: string) {
       const replies = await sql<ProfileRow & { id: number; body: string; created_at: unknown }>`
         select r.id, r.body, r.created_at, p.*
         from story_replies r
-        join profiles p on p.user_id = r.author_id
+        join profile_cards p on p.user_id = r.author_id
         where r.story_id = any(${ids}::int[])
         order by r.created_at asc
         limit 40
@@ -1737,7 +1793,7 @@ export function getStoryDetail(userId: string, authorId: string) {
       const viewers = await sql<ProfileRow & { viewed_at: unknown }>`
         select p.*, v.viewed_at
         from story_views v
-        join profiles p on p.user_id = v.viewer_id
+        join profile_cards p on p.user_id = v.viewer_id
         where v.story_id = any(${ids}::int[])
         order by v.viewed_at desc
         limit 40
@@ -1817,7 +1873,7 @@ async function convoList(sql: Sql, me: string): Promise<Conversation[]> {
   const others = await sql<ProfileRow & { conversation_id: number }>`
     select cm.conversation_id, p.*
     from conversation_members cm
-    join profiles p on p.user_id = cm.user_id
+    join profile_cards p on p.user_id = cm.user_id
     where cm.conversation_id = any(${ids}::int[]) and cm.user_id <> ${me}
   `;
   const lasts = await sql<{
@@ -1899,7 +1955,7 @@ export function getThread(userId: string, conversationId: number, before: number
     `;
     const others = await sql<ProfileRow>`
       select p.* from conversation_members cm
-      join profiles p on p.user_id = cm.user_id
+      join profile_cards p on p.user_id = cm.user_id
       where cm.conversation_id = ${conversationId} and cm.user_id <> ${userId}
       limit 1
     `;
@@ -2025,7 +2081,7 @@ export function listNotifications(userId: string) {
     }>`
       select n.id, n.kind, n.body, n.link, n.created_at, n.read_at, p.*
       from notifications n
-      join profiles p on p.user_id = n.actor_id
+      join profile_cards p on p.user_id = n.actor_id
       where n.user_id = ${userId}
       order by n.created_at desc
       limit 50
@@ -2156,7 +2212,7 @@ export function getCommunity(userId: string, slug: string) {
     const joined = await isMember(sql, community.id, userId);
     const members = await sql<ProfileRow>`
       select p.* from community_members m
-      join profiles p on p.user_id = m.user_id
+      join profile_cards p on p.user_id = m.user_id
       where m.community_id = ${community.id}
       order by m.joined_at asc
       limit 24
