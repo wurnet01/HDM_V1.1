@@ -26,6 +26,7 @@ import { Route as MessagesConversationIdRouteImport } from './routes/messages/$c
 import { Route as PostPostIdRouteImport } from './routes/post/$postId'
 import { Route as UUsernameRouteImport } from './routes/u/$username'
 import { Route as ApiAuthSplatRouteImport } from './routes/api/auth/$'
+import { Route as ApiMediaKindIdRouteImport } from './routes/api/media/$kind/$id'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -112,6 +113,11 @@ const ApiAuthSplatRoute = ApiAuthSplatRouteImport.update({
   path: '/api/auth/$',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiMediaKindIdRoute = ApiMediaKindIdRouteImport.update({
+  id: '/api/media/$kind/$id',
+  path: '/api/media/$kind/$id',
+  getParentRoute: () => rootRouteImport,
+} as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -131,6 +137,7 @@ export interface FileRoutesByFullPath {
   '/communities/': typeof CommunitiesIndexRoute
   '/messages/': typeof MessagesIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/media/$kind/$id': typeof ApiMediaKindIdRoute
 }
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
@@ -150,6 +157,7 @@ export interface FileRoutesByTo {
   '/communities': typeof CommunitiesIndexRoute
   '/messages': typeof MessagesIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/media/$kind/$id': typeof ApiMediaKindIdRoute
 }
 export interface FileRoutesById {
   __root__: typeof rootRouteImport
@@ -170,6 +178,7 @@ export interface FileRoutesById {
   '/communities/': typeof CommunitiesIndexRoute
   '/messages/': typeof MessagesIndexRoute
   '/api/auth/$': typeof ApiAuthSplatRoute
+  '/api/media/$kind/$id': typeof ApiMediaKindIdRoute
 }
 export interface FileRouteTypes {
   fileRoutesByFullPath: FileRoutesByFullPath
@@ -191,6 +200,7 @@ export interface FileRouteTypes {
     | '/communities/'
     | '/messages/'
     | '/api/auth/$'
+    | '/api/media/$kind/$id'
   fileRoutesByTo: FileRoutesByTo
   to:
     | '/'
@@ -210,6 +220,7 @@ export interface FileRouteTypes {
     | '/communities'
     | '/messages'
     | '/api/auth/$'
+    | '/api/media/$kind/$id'
   id:
     | '__root__'
     | '/'
@@ -229,6 +240,7 @@ export interface FileRouteTypes {
     | '/communities/'
     | '/messages/'
     | '/api/auth/$'
+    | '/api/media/$kind/$id'
   fileRoutesById: FileRoutesById
 }
 export interface RootRouteChildren {
@@ -249,6 +261,7 @@ export interface RootRouteChildren {
   CommunitiesIndexRoute: typeof CommunitiesIndexRoute
   MessagesIndexRoute: typeof MessagesIndexRoute
   ApiAuthSplatRoute: typeof ApiAuthSplatRoute
+  ApiMediaKindIdRoute: typeof ApiMediaKindIdRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -372,6 +385,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiAuthSplatRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/media/$kind/$id': {
+      id: '/api/media/$kind/$id'
+      path: '/api/media/$kind/$id'
+      fullPath: '/api/media/$kind/$id'
+      preLoaderRoute: typeof ApiMediaKindIdRouteImport
+      parentRoute: typeof rootRouteImport
+    }
   }
 }
 
@@ -393,6 +413,7 @@ const rootRouteChildren: RootRouteChildren = {
   CommunitiesIndexRoute: CommunitiesIndexRoute,
   MessagesIndexRoute: MessagesIndexRoute,
   ApiAuthSplatRoute: ApiAuthSplatRoute,
+  ApiMediaKindIdRoute: ApiMediaKindIdRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)
