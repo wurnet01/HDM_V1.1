@@ -222,7 +222,7 @@ async function ensureProfile(sql: Sql, userId: string) {
     try {
       await sql`
         insert into profiles (user_id, username, display_name, avatar_url)
-        values (${userId}, ${username}, ${name}, ${users[0].image})
+        values (${userId}, ${username}, ${name}, ${users[0].image?.startsWith("data:") ? null : users[0].image})
       `;
       return;
     } catch (error) {
@@ -1417,7 +1417,10 @@ export function updateProfile(
         updated_at = now()
       where user_id = ${userId}
     `;
-    await sql`update "user" set name = ${displayNameText}, image = ${input.avatarUrl} where id = ${userId}`;
+    // Never copy the avatar into "user".image: it is a base64 data URL, and Better Auth
+    // serializes the user row into the session_data cookie, which then overflows the
+    // request header limit (494 REQUEST_HEADER_TOO_LARGE). The avatar lives in profiles.avatar_url.
+    await sql`update "user" set name = ${displayNameText} where id = ${userId}`;
     const row = await loadProfileRow(sql, userId);
     return toProfile(sql, userId, row);
   }), "Could not save your profile");
